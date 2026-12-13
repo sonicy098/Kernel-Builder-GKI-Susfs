@@ -27,7 +27,7 @@ The result is a single, tailor-made kernel artifact paired with its matching Man
 * **SuSFS Integration:** Automated common-side SuSFS patching and rejection handling across GKI branches (`5.10` / Android 12 through `6.18` / Android 17).
 * **NoMount VFS:** Automatically pulls the latest `nomount.c` and `nomount.h` from `maxsteeel/nomount`, wires them into the kernel build, and bundles the latest flashable `NoMount-KSU-Module` artifact.
 * **Network Optimizations:** One-click injection of BBR congestion control, CAKE queuing, TCP FastOpen, and ECN, along with version-aware user patches.
-* **Custom `uname` Identity:** Optionally override the kernel release suffix (`uname -r`) and build timestamp (`uname -v`), or leave blank to preserve the official Google kernel commit hash and timestamp.
+* **Custom `uname` Identity:** Optionally override the complete reported kernel release (`uname -r`) and build timestamp (`uname -v`). The custom release changes `UTS_RELEASE` only; the selected source version and `LINUX_VERSION_CODE` remain unchanged. Leave blank to use the native Android GKI branch/KMI/SCM release.
 * **Flexible Packaging:** Outputs a ready-to-flash `AnyKernel3` (AK3) zip by default. Supply a direct full OTA ZIP URL to extract the stock `boot.img`, swap in the compiled `Image` with `magiskboot`, and package both the repacked `boot.img` and an AK3 zip.
 
 ---
@@ -61,7 +61,7 @@ In your forked repository, navigate to the **Actions** tab and click **"I unders
 | **Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)** | Enables network optimization configs, injects `tools/user_source/`, and applies matching patches from `tools/user_patches/`. |
 | **Inject nomount VFS module** | Fetches the latest NoMount kernel source, compiles it into the kernel, and downloads the latest `NoMount-KSU-Module` release artifact. |
 | **Full OTA ZIP URL (Optional)** | Leave blank to output a standalone `AnyKernel3` zip (`<RootManager>-<Version>-AK3`). Provide a direct full OTA ZIP URL to output a repacked `boot.img`, an AK3 zip, and `repack_metadata.txt`. |
-| **Custom `uname -r` (Optional)** | Override the kernel release hash/build suffix (e.g., `6.1.162-android14-11-g9dd05ae3a1de-ab16261587`). Leave blank to use the synced Google commit hash. |
+| **Custom `uname -r` (Optional)** | Override the complete reported release (e.g., `5.10.226-android12-9-00047-g4968e29b7f92-ab12786767`). Its major.minor must match the selected Kernel Version family. This changes `UTS_RELEASE`, not the source code version; select the matching source revision separately when source/ABI compatibility matters. Leave blank for the native Android GKI release. |
 | **Custom `uname -v` (Optional)** | Override the kernel build timestamp using a `uname -v` string (e.g., `#1 SMP PREEMPT Thu Sep  3 03:59:00 UTC 2026`) or Unix epoch. Leave blank to use the synced Google commit date. |
 
 4. Click **Run workflow**.
