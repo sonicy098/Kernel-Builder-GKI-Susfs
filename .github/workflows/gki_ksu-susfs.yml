@@ -58,9 +58,9 @@ on:
         
       custom_uname_r:
         description: |
-          Custom uname -r
-          <example>  6.1.162-android14-11-g9dd05ae3a1de-ab16261587
-          (Leave blank for repo default)
+          Full custom uname -r (e.g. 5.10.226-android12-9-00047-g4968e29b7f92-ab12786767).
+          The major.minor version must match the selected Kernel Version family.
+          Leave blank to use the native Android GKI release.
         required: false
         type: string
         default: ''
@@ -83,6 +83,15 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
+
+      - name: Validate builder scripts
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+          python3 -m py_compile scripts/*.py
+          echo ">>> Builder script syntax validation passed."
 
       - name: Evaluate OTA URL for payload.bin compatibility
         run: |
@@ -258,6 +267,8 @@ jobs:
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Sync kernel source
+        env:
+          CUSTOM_UNAME_V: ${{ inputs.custom_uname_v }}
         run: |
           set -euo pipefail
           rm -rf kernel_workspace && mkdir -p kernel_workspace && cd kernel_workspace
@@ -283,19 +294,12 @@ jobs:
           # Capture the PURE Google hash AND the official Unix timestamp (or apply user overrides)
           cd common
 
-          INPUT_R="${{ inputs.custom_uname_r }}"
-          INPUT_V="${{ inputs.custom_uname_v }}"
+          INPUT_V="${CUSTOM_UNAME_V:-}"
 
-          if [ -n "$INPUT_R" ]; then
-            # Strip any leading/trailing whitespace and extract everything after '-g' (preserving -abXXXX)
-            CLEAN_HASH=$(echo "$INPUT_R" | xargs | sed -E 's/^.*-g([0-9a-fA-F]+.*)$/\1/; s/^g([0-9a-fA-F]+)/\1/')
-            echo "OFFICIAL_HASH=$CLEAN_HASH" >> $GITHUB_ENV
-            echo ">>> [OVERRIDE] Using Custom Release Suffix: -g$CLEAN_HASH"
-          else
-            DEFAULT_HASH=$(git rev-parse --short=12 HEAD)
-            echo "OFFICIAL_HASH=$DEFAULT_HASH" >> $GITHUB_ENV
-            echo ">>> Captured Default Hash: $DEFAULT_HASH"
-          fi
+          # Keep the source SCM identity separate from a full uname override.
+          DEFAULT_HASH=$(git rev-parse --short=12 HEAD)
+          echo "OFFICIAL_HASH=$DEFAULT_HASH" >> "$GITHUB_ENV"
+          echo ">>> Captured source commit hash: $DEFAULT_HASH"
 
           if [ -n "$INPUT_V" ]; then
             # Strip '#1 SMP PREEMPT ' prefix if full uname -v was pasted
@@ -535,6 +539,7 @@ jobs:
           ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
           ENABLE_NET_OPTS: ${{ inputs.enable_net_opts }}
           ROOT_MANAGER: ${{ inputs.root_manager }}
+          CUSTOM_UNAME_R: ${{ inputs.custom_uname_r }}
         run: |
           # Injecting the REAL Google identity into the script session
           OFFICIAL_HASH=${{ env.OFFICIAL_HASH }} \
