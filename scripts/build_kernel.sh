@@ -5,6 +5,8 @@ set -euo pipefail
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
 ENABLE_NET_OPTS=${ENABLE_NET_OPTS:-false}
 BASE_VER=${BASE_VER:-}
+CUSTOM_UNAME_R=${CUSTOM_UNAME_R:-}
+CUSTOM_KERNEL_RELEASE=${CUSTOM_KERNEL_RELEASE:-}
 
 echo "=== Initializing Execution Engine ==="
 
@@ -34,7 +36,123 @@ else
     fi
 fi
 
-# 2. Build Timestamp (uname -v): common/init/Makefile (6.1 / 6.6 / 6.12) & mkcompile_h (5.10 / 5.15)
+
+# 2. Resolve Android GKI metadata and optionally override the complete UTS_RELEASE.
+if [ ! -f "common/build.config.common" ]; then
+    echo "[-] common/build.config.common is missing; cannot determine Android/KMI identity." >&2
+    exit 1
+fi
+KERNEL_BRANCH="$(sed -nE 's/^BRANCH="?([^"]+)"?$/\1/p' common/build.config.common | head -n 1)"
+KERNEL_KMI_GENERATION="$(sed -nE 's/^KMI_GENERATION="?([^"]+)"?$/\1/p' common/build.config.common | head -n 1)"
+if [[ ! "$KERNEL_BRANCH" =~ ^android[0-9]+-[0-9]+\.[0-9]+$ ]]; then
+    echo "[-] Unsupported or missing Android GKI BRANCH: '$KERNEL_BRANCH'" >&2
+    exit 1
+fi
+ANDROID_RELEASE="$(printf '%s' "$KERNEL_BRANCH" | cut -d- -f1)"
+BRANCH_KERNEL_FAMILY="$(printf '%s' "$KERNEL_BRANCH" | cut -d- -f2)"
+if [ "$BRANCH_KERNEL_FAMILY" != "$BASE_VER" ]; then
+    echo "[-] Source BRANCH family ($BRANCH_KERNEL_FAMILY) does not match selected kernel family ($BASE_VER)." >&2
+    exit 1
+fi
+if [[ ! "$KERNEL_KMI_GENERATION" =~ ^[0-9]+$ ]]; then
+    echo "[-] Invalid or missing KMI_GENERATION: '$KERNEL_KMI_GENERATION'" >&2
+    exit 1
+fi
+export BRANCH="$KERNEL_BRANCH"
+export KMI_GENERATION="$KERNEL_KMI_GENERATION"
+echo ">>> Android GKI identity: BRANCH=$BRANCH, ANDROID_RELEASE=$ANDROID_RELEASE, KMI_GENERATION=$KMI_GENERATION"
+
+if [ -z "$CUSTOM_UNAME_R" ]; then
+    echo ">>> Custom uname is empty; preserving the source-generated GKI release."
+else
+    CUSTOM_UNAME_R="$(printf '%s' "$CUSTOM_UNAME_R" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ ! "$CUSTOM_UNAME_R" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[A-Za-z0-9._+-]+)?$ ]]; then
+        echo "[-] Invalid custom uname -r: '$CUSTOM_UNAME_R'" >&2
+        echo "    Expected a complete Android GKI release, e.g. 5.10.226-android12-9-00047-g<hash>-ab<id>." >&2
+        exit 1
+    fi
+    CUSTOM_BASE_VER="$(printf '%s' "$CUSTOM_UNAME_R" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')"
+    if [ "$CUSTOM_BASE_VER" != "$BASE_VER" ]; then
+        echo "[-] Custom uname major.minor ($CUSTOM_BASE_VER) does not match selected kernel family ($BASE_VER)." >&2
+        exit 1
+    fi
+    CUSTOM_GKI_PATTERN="-$ANDROID_RELEASE-$KERNEL_KMI_GENERATION(-|$)"
+    if [[ ! "$CUSTOM_UNAME_R" =~ $CUSTOM_GKI_PATTERN ]]; then
+        echo "[-] Custom uname must retain Android/KMI identity $ANDROID_RELEASE-$KERNEL_KMI_GENERATION for this source branch." >&2
+        exit 1
+    fi
+    if [ "${#CUSTOM_UNAME_R}" -gt 64 ]; then
+        echo "[-] Custom uname -r exceeds Linux UTS_RELEASE's 64-byte limit." >&2
+        exit 1
+    fi
+    export CUSTOM_KERNEL_RELEASE="$CUSTOM_UNAME_R"
+    echo ">>> Applying complete custom UTS_RELEASE: $CUSTOM_KERNEL_RELEASE"
+    python3 - <<'PY'
+from pathlib import Path
+import re
+makefile = Path("common/Makefile")
+if not makefile.is_file():
+    raise SystemExit("[-] common/Makefile is missing; cannot apply custom uname.")
+content = makefile.read_text()
+if "BEGIN CUSTOM_KERNEL_RELEASE OVERRIDE" in content:
+    raise SystemExit("[-] Custom uname override block already exists in common/Makefile.")
+target = re.search(r"(?m)^include/config/kernel\.release[ \t]*:", content)
+if not target:
+    raise SystemExit("[-] Could not locate include/config/kernel.release rule in common/Makefile.")
+if not re.search(r"(?m)^filechk_kernel\.release[ \t]*=", content):
+    raise SystemExit("[-] common/Makefile does not define filechk_kernel.release.")
+override = """
+# BEGIN CUSTOM_KERNEL_RELEASE OVERRIDE
+ifneq ($(strip $(CUSTOM_KERNEL_RELEASE)),)
+filechk_kernel.release = echo "$(CUSTOM_KERNEL_RELEASE)"
+endif
+# END CUSTOM_KERNEL_RELEASE OVERRIDE
+
+"""
+content = content[:target.start()] + override + content[target.start():]
+makefile.write_text(content)
+PY
+fi
+
+# Reassert Android/KMI arguments at the exact Kbuild release-generation point.
+python3 - "$KERNEL_BRANCH" "$KERNEL_KMI_GENERATION" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+branch, kmi_generation = sys.argv[1:3]
+if not re.fullmatch(r"android[0-9]+-[0-9]+\.[0-9]+", branch):
+    raise SystemExit(f"[-] Invalid Android branch for kernel.release: {branch!r}")
+if not re.fullmatch(r"[0-9]+", kmi_generation):
+    raise SystemExit(f"[-] Invalid KMI generation for kernel.release: {kmi_generation!r}")
+
+makefile = Path("common/Makefile")
+if not makefile.is_file():
+    raise SystemExit("[-] common/Makefile is missing.")
+content = makefile.read_text()
+marker = "BEGIN ANDROID_GKI_KERNEL_RELEASE OVERRIDE"
+if marker in content:
+    raise SystemExit("[-] Android GKI kernel.release override already exists.")
+
+target = re.search(r"(?m)^include/config/kernel[.]release[ ]*:", content)
+if not target or not re.search(r"(?m)^filechk_kernel[.]release[ ]*=", content):
+    raise SystemExit("[-] Could not locate kernel.release definition and target in common/Makefile.")
+
+override = f"""
+# {marker}
+ifeq ($(strip $(CUSTOM_KERNEL_RELEASE)),)
+filechk_kernel.release = echo "$(KERNELVERSION)$$($(CONFIG_SHELL) $(srctree)/scripts/setlocalversion $(srctree) {branch} {kmi_generation})"
+else
+filechk_kernel.release = echo "$(CUSTOM_KERNEL_RELEASE)"
+endif
+# END {marker}
+
+"""
+content = content[:target.start()] + override + content[target.start():]
+makefile.write_text(content)
+PY
+
+# 3. Build Timestamp (uname -v): common/init/Makefile (6.1 / 6.6 / 6.12 / 6.18) & mkcompile_h (5.10 / 5.15)
 if [ -f "common/init/Makefile" ] && grep -q "^build-timestamp =" common/init/Makefile; then
     sed -i "s|^build-timestamp = .*|build-timestamp = ${BUILD_TIMESTAMP}|g" common/init/Makefile
     echo "  -> Patched common/init/Makefile:"
@@ -67,6 +185,9 @@ if [ "$BASE_VER" != "5.10" ] && [ -f "tools/bazel" ]; then
       $TRIM_FLAGS \
       --action_env=SOURCE_DATE_EPOCH="$OFFICIAL_DATE" \
       --action_env=KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP" \
+      --action_env=BRANCH="${BRANCH:-}" \
+      --action_env=KMI_GENERATION="${KMI_GENERATION:-}" \
+      --action_env=CUSTOM_KERNEL_RELEASE="${CUSTOM_KERNEL_RELEASE:-}" \
       --action_env=STABLE_BUILD_VERSION="-g$OFFICIAL_HASH" \
       --action_env=KLEAF_KERNEL_BUILD_VERSION="-g$OFFICIAL_HASH" \
       --action_env=KLEAF_SKIP_ABI_CHECKS=true \
@@ -86,8 +207,10 @@ else
     export SOURCE_DATE_EPOCH="$OFFICIAL_DATE"
     export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
     
-    # Inject official hash and Make overrides
-    export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
+    # Retain native SCM suffix only when no complete custom release is requested.
+    if [ -z "$CUSTOM_KERNEL_RELEASE" ]; then
+        export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
+    fi
     
     # Run the legacy orchestration script
     if [ -f "build/build.sh" ]; then
@@ -110,17 +233,35 @@ echo ">>> Selected Image: ${IMAGE_PATH}"
 cp -f "${IMAGE_PATH}" ../out/Image
 
 echo ">>> Extracting kernel runtime version string..."
-# Try matching the standard format first, then fall back to a looser grep for legacy banners
-KERNEL_VERSION_STRING=$(strings ../out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)
-
+KERNEL_VERSION_STRING="$(strings ../out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)"
 if [ -z "$KERNEL_VERSION_STRING" ]; then
-    KERNEL_VERSION_STRING=$(strings ../out/Image | grep -i "Linux version" | head -n 1 || true)
+    KERNEL_VERSION_STRING="$(strings ../out/Image | grep -i "Linux version" | head -n 1 || true)"
 fi
-
+KERNEL_RELEASE_FROM_BANNER=""
 if [ -n "$KERNEL_VERSION_STRING" ]; then
     echo "    $KERNEL_VERSION_STRING"
+    KERNEL_RELEASE_FROM_BANNER="$(printf '%s\n' "$KERNEL_VERSION_STRING" | sed -nE 's/.*Linux version ([^ ]+).*/\1/p')"
 else
-    echo "    [!] Notice: Could not read raw banner string directly from compiled Image binary."
+    echo "[-] Could not read the Linux version banner from the compiled Image." >&2
+    exit 1
+fi
+if [ -n "$CUSTOM_KERNEL_RELEASE" ]; then
+    if [ "$KERNEL_RELEASE_FROM_BANNER" != "$CUSTOM_KERNEL_RELEASE" ]; then
+        echo "[-] Custom uname verification failed." >&2
+        echo "    Expected: $CUSTOM_KERNEL_RELEASE" >&2
+        echo "    Actual:   ${KERNEL_RELEASE_FROM_BANNER:-<unavailable>}" >&2
+        exit 1
+    fi
+    echo ">>> [PASS] Compiled Image uname -r exactly matches the custom release."
+else
+    DEFAULT_RELEASE_PATTERN="^[0-9]+\.[0-9]+\.[0-9]+-$ANDROID_RELEASE-$KERNEL_KMI_GENERATION([-+._A-Za-z0-9]+)?$"
+    if [[ ! "$KERNEL_RELEASE_FROM_BANNER" =~ $DEFAULT_RELEASE_PATTERN ]] ||
+       [[ "$KERNEL_RELEASE_FROM_BANNER" != "$BASE_VER".* ]] ||
+       [ "$(LC_ALL=C printf '%s' "$KERNEL_RELEASE_FROM_BANNER" | wc -c | tr -d ' ')" -gt 64 ]; then
+        echo "[-] Default uname does not contain required Android/KMI identity $ANDROID_RELEASE-$KERNEL_KMI_GENERATION: $KERNEL_RELEASE_FROM_BANNER" >&2
+        exit 1
+    fi
+    echo ">>> [PASS] Native Android GKI uname identity is valid: $KERNEL_RELEASE_FROM_BANNER"
 fi
 
 # --- DYNAMIC KCONFIG VALIDATION REPORT ---
