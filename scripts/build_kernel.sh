@@ -5,6 +5,8 @@ set -euo pipefail
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
 ENABLE_NET_OPTS=${ENABLE_NET_OPTS:-false}
 BASE_VER=${BASE_VER:-}
+CUSTOM_UNAME_R=${CUSTOM_UNAME_R:-}
+CUSTOM_KERNEL_RELEASE=${CUSTOM_KERNEL_RELEASE:-}
 
 echo "=== Initializing Execution Engine ==="
 
@@ -34,7 +36,64 @@ else
     fi
 fi
 
-# 2. Build Timestamp (uname -v): common/init/Makefile (6.1 / 6.6 / 6.12) & mkcompile_h (5.10 / 5.15)
+
+# 2. Resolve Android GKI metadata and optionally override the complete UTS_RELEASE.
+if [ -f "common/build.config.common" ]; then
+    KERNEL_BRANCH="$(sed -nE 's/^BRANCH="?([^"]+)"?$/\1/p' common/build.config.common | head -n 1)"
+    KERNEL_KMI_GENERATION="$(sed -nE 's/^KMI_GENERATION="?([^"]+)"?$/\1/p' common/build.config.common | head -n 1)"
+    if [ -n "$KERNEL_BRANCH" ]; then export BRANCH="$KERNEL_BRANCH"; fi
+    if [ -n "$KERNEL_KMI_GENERATION" ]; then export KMI_GENERATION="$KERNEL_KMI_GENERATION"; fi
+fi
+echo ">>> Android GKI metadata: BRANCH=${BRANCH:-<unset>}, KMI_GENERATION=${KMI_GENERATION:-<unset>}"
+
+if [ -z "$CUSTOM_UNAME_R" ]; then
+    echo ">>> Custom uname is empty; preserving the source-generated GKI release."
+else
+    CUSTOM_UNAME_R="$(printf '%s' "$CUSTOM_UNAME_R" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ ! "$CUSTOM_UNAME_R" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[A-Za-z0-9._+-]+)?$ ]]; then
+        echo "[-] Invalid custom uname -r: '$CUSTOM_UNAME_R'" >&2
+        echo "    Expected a complete Android GKI release, e.g. 5.10.226-android12-9-00047-g<hash>-ab<id>." >&2
+        exit 1
+    fi
+    CUSTOM_BASE_VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+    if [ "$CUSTOM_BASE_VER" != "$BASE_VER" ]; then
+        echo "[-] Custom uname major.minor ($CUSTOM_BASE_VER) does not match selected kernel family ($BASE_VER)." >&2
+        exit 1
+    fi
+    if [ "${#CUSTOM_UNAME_R}" -gt 64 ]; then
+        echo "[-] Custom uname -r exceeds Linux UTS_RELEASE's 64-byte limit." >&2
+        exit 1
+    fi
+    export CUSTOM_KERNEL_RELEASE="$CUSTOM_UNAME_R"
+    echo ">>> Applying complete custom UTS_RELEASE: $CUSTOM_KERNEL_RELEASE"
+    python3 - <<'PY'
+from pathlib import Path
+import re
+makefile = Path("common/Makefile")
+if not makefile.is_file():
+    raise SystemExit("[-] common/Makefile is missing; cannot apply custom uname.")
+content = makefile.read_text()
+if "BEGIN CUSTOM_KERNEL_RELEASE OVERRIDE" in content:
+    raise SystemExit("[-] Custom uname override block already exists in common/Makefile.")
+target = re.search(r"(?m)^include/config/kernel\.release[ \t]*:", content)
+if not target:
+    raise SystemExit("[-] Could not locate include/config/kernel.release rule in common/Makefile.")
+if not re.search(r"(?m)^filechk_kernel\.release[ \t]*=", content):
+    raise SystemExit("[-] common/Makefile does not define filechk_kernel.release.")
+override = """
+# BEGIN CUSTOM_KERNEL_RELEASE OVERRIDE
+ifneq ($(strip $(CUSTOM_KERNEL_RELEASE)),)
+filechk_kernel.release = echo "$(CUSTOM_KERNEL_RELEASE)"
+endif
+# END CUSTOM_KERNEL_RELEASE OVERRIDE
+
+"""
+content = content[:target.start()] + override + content[target.start():]
+makefile.write_text(content)
+PY
+fi
+
+# 3. Build Timestamp (uname -v): common/init/Makefile (6.1 / 6.6 / 6.12 / 6.18) & mkcompile_h (5.10 / 5.15)
 if [ -f "common/init/Makefile" ] && grep -q "^build-timestamp =" common/init/Makefile; then
     sed -i "s|^build-timestamp = .*|build-timestamp = ${BUILD_TIMESTAMP}|g" common/init/Makefile
     echo "  -> Patched common/init/Makefile:"
@@ -67,6 +126,9 @@ if [ "$BASE_VER" != "5.10" ] && [ -f "tools/bazel" ]; then
       $TRIM_FLAGS \
       --action_env=SOURCE_DATE_EPOCH="$OFFICIAL_DATE" \
       --action_env=KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP" \
+      --action_env=BRANCH="${BRANCH:-}" \
+      --action_env=KMI_GENERATION="${KMI_GENERATION:-}" \
+      --action_env=CUSTOM_KERNEL_RELEASE="${CUSTOM_KERNEL_RELEASE:-}" \
       --action_env=STABLE_BUILD_VERSION="-g$OFFICIAL_HASH" \
       --action_env=KLEAF_KERNEL_BUILD_VERSION="-g$OFFICIAL_HASH" \
       --action_env=KLEAF_SKIP_ABI_CHECKS=true \
@@ -86,8 +148,10 @@ else
     export SOURCE_DATE_EPOCH="$OFFICIAL_DATE"
     export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
     
-    # Inject official hash and Make overrides
-    export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
+    # Retain native SCM suffix only when no complete custom release is requested.
+    if [ -z "$CUSTOM_KERNEL_RELEASE" ]; then
+        export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
+    fi
     
     # Run the legacy orchestration script
     if [ -f "build/build.sh" ]; then
@@ -110,17 +174,34 @@ echo ">>> Selected Image: ${IMAGE_PATH}"
 cp -f "${IMAGE_PATH}" ../out/Image
 
 echo ">>> Extracting kernel runtime version string..."
-# Try matching the standard format first, then fall back to a looser grep for legacy banners
-KERNEL_VERSION_STRING=$(strings ../out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)
-
+KERNEL_VERSION_STRING="$(strings ../out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)"
 if [ -z "$KERNEL_VERSION_STRING" ]; then
-    KERNEL_VERSION_STRING=$(strings ../out/Image | grep -i "Linux version" | head -n 1 || true)
+    KERNEL_VERSION_STRING="$(strings ../out/Image | grep -i "Linux version" | head -n 1 || true)"
 fi
-
+KERNEL_RELEASE_FROM_BANNER=""
 if [ -n "$KERNEL_VERSION_STRING" ]; then
     echo "    $KERNEL_VERSION_STRING"
+    KERNEL_RELEASE_FROM_BANNER="$(printf '%s\n' "$KERNEL_VERSION_STRING" | sed -nE 's/.*Linux version ([^ ]+).*/\1/p')"
 else
-    echo "    [!] Notice: Could not read raw banner string directly from compiled Image binary."
+    echo "[-] Could not read the Linux version banner from the compiled Image." >&2
+    exit 1
+fi
+if [ -n "$CUSTOM_KERNEL_RELEASE" ]; then
+    if [ "$KERNEL_RELEASE_FROM_BANNER" != "$CUSTOM_KERNEL_RELEASE" ]; then
+        echo "[-] Custom uname verification failed." >&2
+        echo "    Expected: $CUSTOM_KERNEL_RELEASE" >&2
+        echo "    Actual:   ${KERNEL_RELEASE_FROM_BANNER:-<unavailable>}" >&2
+        exit 1
+    fi
+    echo ">>> [PASS] Compiled Image uname -r exactly matches the custom release."
+else
+    if [[ ! "$KERNEL_RELEASE_FROM_BANNER" =~ ^[0-9]+\.[0-9]+\.[0-9]+-android[0-9]+-[0-9]+([-+._A-Za-z0-9]+)?$ ]] ||
+       [[ "$KERNEL_RELEASE_FROM_BANNER" != "$BASE_VER".* ]] ||
+       [ "${#KERNEL_RELEASE_FROM_BANNER}" -gt 64 ]; then
+        echo "[-] Default uname is not a valid Android GKI release for $BASE_VER: $KERNEL_RELEASE_FROM_BANNER" >&2
+        exit 1
+    fi
+    echo ">>> [PASS] Default Android GKI uname is valid: $KERNEL_RELEASE_FROM_BANNER"
 fi
 
 # --- DYNAMIC KCONFIG VALIDATION REPORT ---
