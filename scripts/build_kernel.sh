@@ -195,13 +195,16 @@ if [ -n "$CUSTOM_KERNEL_RELEASE" ]; then
     fi
     echo ">>> [PASS] Compiled Image uname -r exactly matches the custom release."
 else
-    if [[ ! "$KERNEL_RELEASE_FROM_BANNER" =~ ^[0-9]+\.[0-9]+\.[0-9]+-android[0-9]+-[0-9]+([-+._A-Za-z0-9]+)?$ ]] ||
+    # Do not force Google's Android/KMI suffix format when the user leaves
+    # custom_uname_r blank. Some valid source trees generate releases such as
+    # 5.10.276-g<hash>; preserve that native value after basic sanity checks.
+    if [[ ! "$KERNEL_RELEASE_FROM_BANNER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+._-][A-Za-z0-9._+-]+)?$ ]] ||
        [[ "$KERNEL_RELEASE_FROM_BANNER" != "$BASE_VER".* ]] ||
        [ "${#KERNEL_RELEASE_FROM_BANNER}" -gt 64 ]; then
-        echo "[-] Default uname is not a valid Android GKI release for $BASE_VER: $KERNEL_RELEASE_FROM_BANNER" >&2
+        echo "[-] Default uname is not a valid native kernel release for $BASE_VER: $KERNEL_RELEASE_FROM_BANNER" >&2
         exit 1
     fi
-    echo ">>> [PASS] Default Android GKI uname is valid: $KERNEL_RELEASE_FROM_BANNER"
+    echo ">>> [PASS] Native source-generated uname is valid: $KERNEL_RELEASE_FROM_BANNER"
 fi
 
 # --- DYNAMIC KCONFIG VALIDATION REPORT ---
